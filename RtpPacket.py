@@ -2,6 +2,8 @@ import sys
 from time import time
 HEADER_SIZE = 12
 
+# cmt de push
+
 class RtpPacket:
     def __init__(self):
         self.header = bytearray(HEADER_SIZE)

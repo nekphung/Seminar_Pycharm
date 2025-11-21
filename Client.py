@@ -12,6 +12,7 @@ import tempfile
 CACHE_FILE_NAME = "cache-"
 CACHE_FILE_EXT = ".jpg"
 
+# cmt de push
 
 class Client:
     INIT = 0
