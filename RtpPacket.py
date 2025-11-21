@@ -2,7 +2,7 @@ import sys
 from time import time
 HEADER_SIZE = 12
 
-# cmt de push
+# cmt de push len
 
 class RtpPacket:
     def __init__(self):
