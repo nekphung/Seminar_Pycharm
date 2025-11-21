@@ -12,7 +12,6 @@ import tempfile
 CACHE_FILE_NAME = "cache-"
 CACHE_FILE_EXT = ".jpg"
 
-# comment de push code len
 
 class Client:
     INIT = 0
@@ -57,18 +56,23 @@ class Client:
         self.rtspSocket = None
         self.rtpSocket = None
 
+        # Thêm biến để theo dõi kết thúc video
+        self.video_finished = False
+        self.last_frame_time = 0
+        self.video_end_detected = False
+
         self.connectToServer()
 
     def setup_caching_system(self):
         """Thiết lập hệ thống caching"""
         # Memory cache
-        self.frame_cache = {}   # Dictionary: {hash: frame_data}
-        self.cache_hits = 0     # Đếm cache hits
-        self.cache_misses = 0   # Đếm cache misses
+        self.frame_cache = {}  # Dictionary: {hash: frame_data}
+        self.cache_hits = 0  # Đếm cache hits
+        self.cache_misses = 0  # Đếm cache misses
 
-        # Buffer với caching - TĂNG KÍCH THƯỚC BUFFER
+        # Buffer với kích thước VỪA PHẢI
         self.frameBuffer = deque()  # Queue for frames
-        self.bufferSize = 120       # Maximum number of frames in buffer
+        self.bufferSize = 50  # GIẢM buffer size xuống 50 frame (vừa phải)
 
         # Control flags
         self.isReceivingFrames = False
@@ -84,12 +88,12 @@ class Client:
             'last_frame_time': 0
         }
 
-        # Frame timing control
+        # Frame timing control - Tốc độ phát bình thường
         self.frameInterval = 0.042  # ~24 fps
         self.lastDisplayTime = 0
         self.frameDropCount = 0
 
-        print("Initialized client-side caching system")
+        print("Initialized client-side caching system with moderate buffer size")
 
     def createWidgets(self):
         """Build GUI"""
@@ -154,11 +158,13 @@ class Client:
             else:
                 self.cacheLabel.config(fg="red")
 
-    # REAL-TIME FRAME RECEIVER
+    # REAL-TIME FRAME RECEIVER - SỬA ĐỂ PHÁT HIỆN KẾT THÚC VIDEO
     def startFrameReceiver(self):
         """Start receiving frames immediately"""
         if not self.isReceivingFrames and self.rtpSocket:
             self.isReceivingFrames = True
+            self.video_finished = False
+            self.video_end_detected = False
             self.statusLabel.config(text="Status: Receiving frames...")
             print("Starting to receive frames immediately...")
 
@@ -167,19 +173,25 @@ class Client:
             print("Frame receiver thread started!")
 
     def receiveAndCacheFrames(self):
-        """Nhận frames liên tục - ĐÃ SỬA LỖI"""
+        """Nhận frames liên tục - KHÔNG NHẬN QUÁ NHANH"""
         print("Starting to receive frames from server...")
         total_frames_received = 0
         last_log_time = time()
+        no_frame_timeout = 0
+        MAX_NO_FRAME_TIME = 5.0  # 5 giây không có frame mới thì coi như kết thúc
 
         while self.isReceivingFrames:
             try:
-                # Giảm timeout để nhận frames nhanh hơn
-                self.rtpSocket.settimeout(0.1)
+                # Tăng timeout lên để không nhận quá nhanh
+                self.rtpSocket.settimeout(1.0)
                 data, addr = self.rtpSocket.recvfrom(65536)
 
                 if not data:
                     continue
+
+                # Reset timeout khi nhận được frame
+                no_frame_timeout = 0
+                self.last_frame_time = time()
 
                 rtpPacket = RtpPacket()
                 rtpPacket.decode(data)
@@ -188,38 +200,48 @@ class Client:
                 markerBit = rtpPacket.marker()
                 payload = rtpPacket.getPayload()
 
+                # KIỂM TRA CÓ PHẢI FRAME KẾT THÚC KHÔNG
+                if rtpPacket.isEndOfStream():
+                    print("=== VIDEO END DETECTED ===")
+                    self.video_end_detected = True
+                    self.video_finished = True
+                    self.stopPlayback()
+                    self.statusLabel.config(text="Status: Waiting for frames...")
+                    self.updateBufferLabel()
+                    continue
+
                 # DEBUG - Log received frames
                 total_frames_received += 1
                 current_time = time()
-                if current_time - last_log_time >= 2.0:  # Log every 2 seconds
-                    print(f"Received {total_frames_received} frames | Buffer: {len(self.frameBuffer)}/{self.bufferSize}")
+                if current_time - last_log_time >= 2.0:
+                    print(
+                        f"Received {total_frames_received} frames | Buffer: {len(self.frameBuffer)}/{self.bufferSize}")
                     last_log_time = current_time
 
                 # Xử lý frame fragmentation
                 if currFrameNbr != self.currentFrameNum:
-                    self.rtpBuffer = b''  # Reset buffer for new frame
+                    self.rtpBuffer = b''
                     self.currentFrameNum = currFrameNbr
 
                 self.rtpBuffer += payload
 
                 # Khi frame hoàn chỉnh (marker bit = 1)
                 if markerBit == 1:
-                    # Tạo hash cho frame để caching
                     frame_hash = rtpPacket.getFrameHash()
 
                     # Cache frame mới
                     if frame_hash not in self.frame_cache:
                         self.cache_frame(frame_hash, self.rtpBuffer)
 
-                    # LUÔN LUÔN thêm vào buffer (không giới hạn khi SETUP)
-                    # Chỉ giới hạn khi đang PLAYING để tránh tràn bộ nhớ
-                    if self.state != self.PLAYING or len(self.frameBuffer) < self.bufferSize:
+                    # CHỈ thêm vào buffer nếu chưa đầy
+                    if len(self.frameBuffer) < self.bufferSize:
                         self.frameBuffer.append((currFrameNbr, self.rtpBuffer, frame_hash))
-                        self.updateBufferLabel()
+                    else:
+                        # Buffer đã đầy, bỏ qua frame này hoặc thay thế frame cũ
+                        # Có thể chọn strategy: bỏ qua hoặc thay thế frame cũ nhất
+                        pass
 
-                        # Log khi buffer đầy
-                        if len(self.frameBuffer) >= self.bufferSize and self.state != self.PLAYING:
-                            print(f"Buffer full: {len(self.frameBuffer)}/{self.bufferSize} frames")
+                    self.updateBufferLabel()
 
                     self.performance_stats['frames_received'] += 1
                     self.performance_stats['last_frame_time'] = time()
@@ -232,6 +254,12 @@ class Client:
 
             except socket.timeout:
                 # Timeout is normal, continue loop
+                no_frame_timeout += 1.0
+                if no_frame_timeout >= MAX_NO_FRAME_TIME and len(self.frameBuffer) == 0 and self.state == self.PLAYING:
+                    print("No frames received for long time - video may have ended")
+                    self.video_finished = True
+                    self.stopPlayback()
+                    self.statusLabel.config(text="Status: Waiting for frames...")
                 continue
             except Exception as e:
                 if self.isReceivingFrames:
@@ -245,10 +273,10 @@ class Client:
         """Stop receiving frames"""
         self.isReceivingFrames = False
 
-    # HỆ THỐNG PHÁT VIDEO
+    # HỆ THỐNG PHÁT VIDEO - SỬA ĐỂ DỪNG KHI HẾT VIDEO
     def startPlayback(self):
         """Bắt đầu phát video từ buffer"""
-        if not self.isPlaying:
+        if not self.isPlaying and not self.video_finished:
             self.isPlaying = True
             self.playEvent.clear()
             self.statusLabel.config(text="Status: Playing...")
@@ -258,17 +286,28 @@ class Client:
             self.playbackThread.start()
 
     def stopPlayback(self):
-        """Dừng phát video"""
+        """Dừng phát video - nhưng vẫn tiếp tục nhận frame"""
         self.isPlaying = False
         self.playEvent.set()
-        self.statusLabel.config(text="Status: Paused")
+        if self.video_finished:
+            self.statusLabel.config(text="Status: Waiting for frames...")
+        else:
+            self.statusLabel.config(text="Status: Paused (still receiving frames)")
 
     def playFromBuffer(self):
-        """Phát video từ buffer"""
+        """Phát video từ buffer - DỪNG KHI HẾT VIDEO"""
         print("Starting playback from buffer...")
         consecutive_empty_cycles = 0
+        MAX_EMPTY_CYCLES = 30  # Tăng số chu kỳ kiểm tra buffer rỗng
 
         while self.isPlaying and not self.playEvent.is_set():
+            # KIỂM TRA NẾU VIDEO ĐÃ KẾT THÚC VÀ BUFFER RỖNG
+            if (self.video_finished or self.video_end_detected) and len(self.frameBuffer) == 0:
+                print("Video finished and buffer empty - stopping playback")
+                self.stopPlayback()
+                self.statusLabel.config(text="Status: Waiting for frames...")
+                break
+
             currentTime = time()
             elapsed = currentTime - self.lastDisplayTime
 
@@ -314,9 +353,12 @@ class Client:
                         self.statusLabel.config(text="Status: Waiting for frames...")
                         threading.Event().wait(0.1)
                         consecutive_empty_cycles = 0
-                    else:
-                        # Bỏ qua frame này
-                        self.frameDropCount += 1
+
+                    # Nếu buffer rỗng quá lâu và không còn nhận frame, dừng playback
+                    if consecutive_empty_cycles >= MAX_EMPTY_CYCLES and not self.isReceivingFrames:
+                        print("Buffer empty for too long and no frame receiver - stopping playback")
+                        self.stopPlayback()
+                        break
 
             # Reduce CPU usage
             threading.Event().wait(0.001)
@@ -331,24 +373,23 @@ class Client:
         buffer_ratio = len(self.frameBuffer) / self.bufferSize
         if buffer_ratio < 0.1:
             self.bufferLabel.config(fg="red")
-            self.statusLabel.config(text="Status: Very low buffer - May stutter")
         elif buffer_ratio < 0.3:
             self.bufferLabel.config(fg="orange")
-            self.statusLabel.config(text="Status: Low buffer")
         elif buffer_ratio < 0.7:
             self.bufferLabel.config(fg="blue")
-            self.statusLabel.config(text="Status: Playing - Stable buffer")
         else:
             self.bufferLabel.config(fg="green")
-            self.statusLabel.config(text="Status: Playing - Good buffer")
 
     # =========================================================================
-    # ORIGINAL METHODS
+    # ORIGINAL METHODS - SỬA ĐỔI ĐỂ XỬ LÝ KẾT THÚC VIDEO
     # =========================================================================
 
     def setupMovie(self):
         """SETUP - start receiving frames immediately"""
         if self.state == self.INIT:
+            # Reset trạng thái video khi setup lại
+            self.video_finished = False
+            self.video_end_detected = False
             print(f"Sending SETUP request for file: {self.fileName}")
             self.sendRtspRequest(self.SETUP)
 
@@ -371,11 +412,17 @@ class Client:
         if self.state == self.PLAYING:
             print("Sending PAUSE request")
             self.sendRtspRequest(self.PAUSE)
-            self.stopPlayback()
+            self.stopPlayback()  # QUAN TRỌNG: Chỉ dừng playback, KHÔNG dừng frame receiver
 
     def playMovie(self):
         """PLAY - continue playing from existing buffer"""
         if self.state == self.READY:
+            # Kiểm tra nếu video đã kết thúc
+            if self.video_finished:
+                print("Video has finished - cannot play without new setup")
+                tkMessageBox.showinfo("Video Finished", "Video has finished. Please setup again to replay.")
+                return
+
             print("Sending PLAY request")
 
             # Kiểm tra buffer trước khi phát
@@ -384,10 +431,6 @@ class Client:
 
             if buffer_count < 10:
                 print("Warning: Low buffer, video may stutter")
-
-            if not self.isReceivingFrames:
-                print("Restarting frame receiver...")
-                self.startFrameReceiver()
 
             self.startPlayback()
             self.sendRtspRequest(self.PLAY)
@@ -402,6 +445,9 @@ class Client:
             print(f"Frames in cache: {len(self.frame_cache)}")
             print(f"Total frames received: {self.performance_stats['frames_received']}")
             print(f"Frames dropped: {self.frameDropCount}")
+            print(f"Video finished: {self.video_finished}")
+
+    # ... (CÁC PHƯƠNG THỨC KHÁC GIỮ NGUYÊN)
 
     def listenRtp(self):
         """Keep for compatibility"""
@@ -573,14 +619,17 @@ class Client:
                     self.state = self.READY
                     print("RTSP State: READY")
                     self.openRtpPort()
-                    # Bắt đầu nhận frames NGAY SAU SETUP
-                    self.startFrameReceiver()
+                    # QUAN TRỌNG: Bắt đầu nhận frames NGAY SAU SETUP
+                    if not self.isReceivingFrames:
+                        self.startFrameReceiver()
+                    else:
+                        print("Frame receiver already running after SETUP")
                 elif self.requestSent == self.PLAY:
                     self.state = self.PLAYING
                     print("RTSP State: PLAYING")
                 elif self.requestSent == self.PAUSE:
                     self.state = self.READY
-                    print("RTSP State: READY (paused)")
+                    print("RTSP State: READY (paused) - Frame receiver continues running")
                 elif self.requestSent == self.TEARDOWN:
                     self.state = self.INIT
                     print("RTSP State: INIT (teardown)")
